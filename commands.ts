@@ -271,7 +271,7 @@ async function runOnApps(apps: ResolvedApp[], action: "stop" | "start") {
         exitOnError: false,
     });
     await listr.run();
-    if (listr.errors.length) process.exitCode = 1;
+    if (listr.tasks.some((t) => t.hasFailed())) process.exitCode = 1;
 }
 
 const RESTART_SETTLE_MS = 10_000;
@@ -373,7 +373,7 @@ async function restartRevisions(apps: ResolvedApp[]) {
         exitOnError: false,
     });
     await listr.run();
-    if (listr.errors.length) process.exitCode = 1;
+    if (listr.tasks.some((t) => t.hasFailed())) process.exitCode = 1;
 }
 
 /** List the matching apps, ask for confirmation, then perform the action. */
