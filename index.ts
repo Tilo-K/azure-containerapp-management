@@ -18,7 +18,9 @@ Actions (default: list):
   -l,  --list                 List matching apps
   -s,  --start                Start matching apps
   -t,  --stop                 Stop matching apps
-  -r,  --restart              Stop, then start matching apps
+  -r,  --restart              Restart the active revision(s) in place and
+                              wait until they are healthy again
+       --hard                 With -r: stop, then start the whole app instead
   -fl, --logs <glob>          Follow logs of an app
 
 Filters (combine freely):
@@ -56,6 +58,7 @@ async function main() {
             "--stop": Boolean,
             "--start": Boolean,
             "--restart": Boolean,
+            "--hard": Boolean,
             "--glob": [String],
             "--exclude": [String],
             "--group": [String],
@@ -107,7 +110,10 @@ async function main() {
     } else if (args["--start"]) {
         await confirmAndRun(filter, "start");
     } else if (args["--restart"]) {
-        await confirmAndRun(filter, "restart");
+        await confirmAndRun(
+            filter,
+            args["--hard"] ? "hard-restart" : "restart",
+        );
     } else {
         await listApps(filter);
     }

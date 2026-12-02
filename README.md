@@ -34,6 +34,15 @@ Run `capp --help` for the full list of flags.
 Filters combine: `capp -r -G backend -x 'legacy-*'` restarts every app in the
 `backend` group except the legacy ones.
 
+### Restarting
+
+`capp -r` restarts every **active revision** of the matching apps in place
+(the `restart revision` API, same as `az containerapp revision restart`), then
+waits until each revision is `Running` and `Healthy` again (10 min timeout).
+Stopped apps and revisions scaled to zero are skipped.
+
+`capp -r --hard` uses the old behaviour: stop all matching apps, then start them.
+
 ### Groups
 
 Groups are saved app selections (stored by resource id in

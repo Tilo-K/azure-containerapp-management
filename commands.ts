@@ -242,12 +242,13 @@ async function followLogs(filter: AppFilter) {
     await $`az containerapp logs show --name ${app.name} --resource-group ${parsed.resourceGroupName} --follow`;
 }
 
-type Action = "stop" | "start" | "restart";
+type Action = "stop" | "start" | "restart" | "hard-restart";
 
 const verbs: Record<Action, [string, string]> = {
     stop: ["stop", "Stopping"],
     start: ["start", "Starting"],
-    restart: ["restart", "Restarting"],
+    restart: ["restart (active revisions of)", "Restarting"],
+    "hard-restart": ["stop and start", "Restarting"],
 };
 
 async function runOnApps(apps: ResolvedApp[], action: "stop" | "start") {
@@ -265,10 +266,114 @@ async function runOnApps(apps: ResolvedApp[], action: "stop" | "start") {
                   ),
     }));
     console.log(`${verbs[action][1]} ${tasks.length} apps`);
-    await new Listr(tasks, {
+    const listr = new Listr(tasks, {
         concurrent: true,
         exitOnError: false,
-    }).run();
+    });
+    await listr.run();
+    if (listr.errors.length) process.exitCode = 1;
+}
+
+const RESTART_SETTLE_MS = 10_000;
+const RESTART_POLL_MS = 5_000;
+const RESTART_TIMEOUT_MS = 10 * 60_000;
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/**
+ * Restart every active revision of an app in place (no stop/start of the
+ * app, no new revision) and wait until each one is Running and Healthy again.
+ */
+async function restartAppRevisions(
+    { client, parsed }: ResolvedApp,
+    setTitle: (title: string) => void,
+    skip: (reason: string) => void,
+) {
+    const rg = parsed.resourceGroupName;
+    const name = parsed.name;
+
+    const revisions = [];
+    for await (const rev of client.containerAppsRevisions.listRevisions(
+        rg,
+        name,
+    )) {
+        if (rev.active && rev.name) revisions.push(rev);
+    }
+    // Scaled-to-zero revisions have no replicas to restart.
+    const targets = revisions.filter((r) => r.replicas !== 0);
+    if (targets.length === 0) {
+        skip(
+            revisions.length === 0
+                ? `${name}: no active revisions (stopped?) - use --start or --hard`
+                : `${name}: active revisions are scaled to zero, nothing to restart`,
+        );
+        return;
+    }
+
+    const revNames = targets.map((r) => r.name!);
+    const label = `${name} [${revNames.join(", ")}]`;
+    setTitle(`${label}: requesting restart`);
+    await Promise.all(
+        revNames.map((rev) =>
+            client.containerAppsRevisions.restartRevision(rg, name, rev),
+        ),
+    );
+
+    // The API returns once the restart is accepted; give the platform a
+    // moment to start replacing replicas before trusting the health state.
+    setTitle(`${label}: restarting`);
+    await sleep(RESTART_SETTLE_MS);
+
+    const deadline = Date.now() + RESTART_TIMEOUT_MS;
+    const pending = new Set(revNames);
+    while (pending.size) {
+        const states: string[] = [];
+        for (const rev of [...pending]) {
+            const r = await client.containerAppsRevisions.getRevision(
+                rg,
+                name,
+                rev,
+            );
+            if (r.runningState === "Failed") {
+                throw new Error(
+                    `${rev} failed: ${r.provisioningError ?? r.runningState}`,
+                );
+            }
+            const healthy =
+                r.runningState === "Running" &&
+                (r.healthState === "Healthy" || r.healthState === "None");
+            if (healthy) pending.delete(rev);
+            else states.push(`${rev}: ${r.runningState}/${r.healthState}`);
+        }
+        if (!pending.size) break;
+        if (Date.now() > deadline) {
+            throw new Error(
+                `timed out waiting for healthy revisions (${states.join(", ")})`,
+            );
+        }
+        setTitle(`${name}: waiting (${states.join(", ")})`);
+        await sleep(RESTART_POLL_MS);
+    }
+    setTitle(label);
+}
+
+async function restartRevisions(apps: ResolvedApp[]) {
+    const tasks = apps.map((resolved) => ({
+        title: resolved.parsed.name,
+        task: (_ctx: unknown, task: any) =>
+            restartAppRevisions(
+                resolved,
+                (t) => (task.title = t),
+                (reason) => task.skip(reason),
+            ),
+    }));
+    console.log(`Restarting active revisions of ${tasks.length} apps`);
+    const listr = new Listr(tasks, {
+        concurrent: true,
+        exitOnError: false,
+    });
+    await listr.run();
+    if (listr.errors.length) process.exitCode = 1;
 }
 
 /** List the matching apps, ask for confirmation, then perform the action. */
@@ -285,6 +390,8 @@ async function confirmAndRun(filter: AppFilter, action: Action) {
     }
 
     if (action === "restart") {
+        await restartRevisions(apps);
+    } else if (action === "hard-restart") {
         await runOnApps(apps, "stop");
         await runOnApps(apps, "start");
     } else {
@@ -423,6 +530,7 @@ export {
     getApps,
     listApps,
     confirmAndRun,
+    restartRevisions,
     followLogs,
     listGroups,
     editGroup,
