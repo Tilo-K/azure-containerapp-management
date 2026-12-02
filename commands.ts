@@ -103,7 +103,10 @@ function globsMatcher(globs: string[]): (s: string) => boolean {
  * Resolve the container apps matching the filter.
  * Apps are returned sorted by name.
  */
-async function getApps(filter: AppFilter): Promise<ResolvedApp[]> {
+async function getApps(
+    filter: AppFilter,
+    opts: { warn?: boolean } = {},
+): Promise<ResolvedApp[]> {
     const include = globsMatcher(
         filter.include.length ? filter.include : ["*"],
     );
@@ -164,6 +167,7 @@ async function getApps(filter: AppFilter): Promise<ResolvedApp[]> {
         const missing = [...members].filter((id) => !found.has(id));
         // Only report members that disappeared, not those removed on purpose by -g/-x.
         if (
+            opts.warn !== false &&
             missing.length &&
             !filter.include.length &&
             !filter.exclude.length

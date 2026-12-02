@@ -9,6 +9,7 @@ import {
     deleteGroup,
     type AppFilter,
 } from "./commands";
+import { watchStatus } from "./watch";
 
 const HELP = `capp - manage Azure Container Apps
 
@@ -21,6 +22,9 @@ Actions (default: list):
   -r,  --restart              Restart the active revision(s) in place and
                               wait until they are healthy again
        --hard                 With -r: stop, then start the whole app instead
+  -w,  --watch                Live status view: state, replicas, restarts,
+                              revision and image tag of matching apps
+       --interval <seconds>   Refresh interval for --watch (default 10)
   -fl, --logs <glob>          Follow logs of an app
 
 Filters (combine freely):
@@ -40,6 +44,7 @@ Examples:
   capp -r -g 'api-*' -x '*-worker'
   capp -r -G backend -x 'legacy-*'
   capp --group-create backend -g 'api-*'
+  capp -w -G backend
 `;
 
 // `arg` only supports single-character short flags, so map the legacy
@@ -59,6 +64,8 @@ async function main() {
             "--start": Boolean,
             "--restart": Boolean,
             "--hard": Boolean,
+            "--watch": Boolean,
+            "--interval": Number,
             "--glob": [String],
             "--exclude": [String],
             "--group": [String],
@@ -72,6 +79,7 @@ async function main() {
             "-l": "--list",
             "-g": "--glob",
             "-x": "--exclude",
+            "-w": "--watch",
             "-G": "--group",
             "-s": "--start",
             "-r": "--restart",
@@ -100,6 +108,12 @@ async function main() {
         await editGroup(args["--group-edit"], filter, "edit");
     } else if (args["--group-delete"]) {
         await deleteGroup(args["--group-delete"]);
+    } else if (args["--watch"]) {
+        const interval = args["--interval"] ?? 10;
+        if (!(interval >= 2)) {
+            throw new Error("--interval must be at least 2 seconds");
+        }
+        await watchStatus(filter, interval);
     } else if (args["--logs"]) {
         await followLogs({
             ...filter,

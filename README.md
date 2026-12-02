@@ -43,6 +43,19 @@ Stopped apps and revisions scaled to zero are skipped.
 
 `capp -r --hard` uses the old behaviour: stop all matching apps, then start them.
 
+### Watching status
+
+`capp -w` (combine with any filter, e.g. `capp -w -G backend`) opens a live
+view that refreshes every 10 s (`--interval <seconds>` to change). Per app it shows:
+
+- running status
+- ready/total replicas across active revisions, plus the scale range (min-max)
+- container restart count, with `(+N)` for restarts since the watch started
+- active revision (`+N` when several are active) and image tag(s)
+
+Keys: `↑/↓` (or `j/k`) move, `Enter` expand an app into revisions, replicas
+and containers, `e` expand all, `r` refresh now, `q` quit.
+
 ### Groups
 
 Groups are saved app selections (stored by resource id in

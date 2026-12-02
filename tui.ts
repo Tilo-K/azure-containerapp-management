@@ -15,9 +15,9 @@ export type MultiSelectOptions = {
     initiallySelected?: Iterable<string>;
 };
 
-const ESC = "\x1b";
-const CSI = ESC + "[";
-const c = {
+export const ESC = "\x1b";
+export const CSI = ESC + "[";
+export const c = {
     reset: CSI + "0m",
     bold: CSI + "1m",
     dim: CSI + "2m",
@@ -25,7 +25,17 @@ const c = {
     green: CSI + "32m",
     yellow: CSI + "33m",
     cyan: CSI + "36m",
+    red: CSI + "31m",
 };
+
+/** Split a raw stdin chunk into individual keys (escape sequences or single chars). */
+export function splitKeys(data: Buffer | string): string[] {
+    return (
+        data
+            .toString()
+            .match(/\x1b\[[0-9;]*[A-Za-z~]|\x1bO[A-Za-z]|\x1b|[\s\S]/g) ?? []
+    );
+}
 
 function matcher(filter: string): (item: SelectItem) => boolean {
     const f = filter.trim();
@@ -41,7 +51,7 @@ function matcher(filter: string): (item: SelectItem) => boolean {
     };
 }
 
-function truncate(s: string, width: number): string {
+export function truncate(s: string, width: number): string {
     if (width <= 0) return "";
     return s.length > width ? s.slice(0, Math.max(0, width - 1)) + "…" : s;
 }
@@ -247,10 +257,7 @@ export function multiSelect(
         }
 
         function onData(data: Buffer | string) {
-            const s = data.toString();
-            // Split the chunk into individual keys (escape sequences or single chars).
-            const re = /\x1b\[[0-9;]*[A-Za-z~]|\x1bO[A-Za-z]|\x1b|[\s\S]/g;
-            for (const m of s.match(re) ?? []) {
+            for (const m of splitKeys(data)) {
                 if (!handleKey(m)) return;
             }
             render();
