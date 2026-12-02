@@ -8,6 +8,16 @@ import {
 } from "@azure/arm-appcontainers";
 
 import { $ } from "bun";
+import {
+    getGroup,
+    loadGroups,
+    upsertGroup,
+    deleteGroup as removeGroup,
+    groupsFilePath,
+    subscriptionIdFromAppId,
+    type GroupMember,
+} from "./groups";
+import { multiSelect } from "./tui";
 
 type AzSubscription = {
     id: string;
@@ -22,6 +32,23 @@ type IdParts = {
     subscriptionId: string;
     resourceGroupName: string;
     name: string;
+};
+
+export type AppFilter = {
+    /** Glob on tenant display name. */
+    tenant: string;
+    /** App must match at least one of these globs (empty = everything). */
+    include: string[];
+    /** App is dropped if it matches any of these globs. */
+    exclude: string[];
+    /** App must be a member of at least one of these groups (empty = no group filter). */
+    groups: string[];
+};
+
+export type ResolvedApp = {
+    app: ContainerApp;
+    parsed: IdParts;
+    client: ContainerAppsAPIClient;
 };
 
 let cachedSubscriptions: AzSubscription[] | undefined = undefined;
@@ -67,95 +94,147 @@ function parseContainerAppId(id: string): IdParts {
     return { subscriptionId: m[1]!, resourceGroupName: m[2]!, name: m[3]! };
 }
 
-async function getApps(glob: string = "*", tenantGlob: string) {
-    const apps = [];
-    const subscriptions = await getCliSubscriptions(tenantGlob);
+function globsMatcher(globs: string[]): (s: string) => boolean {
+    const compiled = globs.map((g) => new Glob(g));
+    return (s) => compiled.some((g) => g.match(s));
+}
 
-    const pattern = new Glob(glob);
+/**
+ * Resolve the container apps matching the filter.
+ * Apps are returned sorted by name.
+ */
+async function getApps(filter: AppFilter): Promise<ResolvedApp[]> {
+    const include = globsMatcher(
+        filter.include.length ? filter.include : ["*"],
+    );
+    const exclude = globsMatcher(filter.exclude);
 
-    for (const sub of subscriptions) {
-        const credential = new AzureCliCredential({
-            tenantId: sub.tenantId,
-        });
-        const client = new ContainerAppsAPIClient(credential, sub.id);
-
-        const result = await client.containerApps.listBySubscription();
-
-        for await (const app of result) {
-            if (!pattern.match(app.name ?? "")) {
-                continue;
+    // Group membership (union of all requested groups), keyed on lowercase resource id.
+    let members: Set<string> | undefined;
+    let groupSubs: Set<string> | undefined;
+    if (filter.groups.length) {
+        members = new Set();
+        groupSubs = new Set();
+        for (const name of filter.groups) {
+            const group = await getGroup(name);
+            if (!group) {
+                throw new Error(
+                    `Unknown group "${name}". Use --groups to list groups.`,
+                );
             }
-
-            apps.push(app);
+            for (const m of group.apps) {
+                members.add(m.id.toLowerCase());
+                const sub = subscriptionIdFromAppId(m.id);
+                if (sub) groupSubs.add(sub);
+            }
         }
     }
+
+    let subscriptions = await getCliSubscriptions(filter.tenant);
+    if (groupSubs) {
+        // Only query the subscriptions that actually contain group members.
+        subscriptions = subscriptions.filter((s) =>
+            groupSubs!.has(s.id.toLowerCase()),
+        );
+    }
+
+    const lists = await Promise.all(
+        subscriptions.map(async (sub) => {
+            const credential = new AzureCliCredential({
+                tenantId: sub.tenantId,
+            });
+            const client = new ContainerAppsAPIClient(credential, sub.id);
+            const out: ResolvedApp[] = [];
+            for await (const app of client.containerApps.listBySubscription()) {
+                const name = app.name ?? "";
+                if (!app.id) continue;
+                if (members && !members.has(app.id.toLowerCase())) continue;
+                if (!include(name) || exclude(name)) continue;
+                out.push({ app, parsed: parseContainerAppId(app.id), client });
+            }
+            return out;
+        }),
+    );
+
+    const apps = lists.flat();
+    apps.sort((a, b) => (a.app.name ?? "").localeCompare(b.app.name ?? ""));
+
+    if (members) {
+        const found = new Set(apps.map((a) => a.app.id!.toLowerCase()));
+        const missing = [...members].filter((id) => !found.has(id));
+        // Only report members that disappeared, not those removed on purpose by -g/-x.
+        if (
+            missing.length &&
+            !filter.include.length &&
+            !filter.exclude.length
+        ) {
+            console.warn(
+                `Warning: ${missing.length} group member(s) not found (deleted, or outside the tenant filter):\n` +
+                    missing.map((id) => "  - " + id).join("\n"),
+            );
+        }
+    }
+
     return apps;
 }
 
-async function listApps(
-    tenantGlob: string,
-    glob: string = "*",
-    nums: boolean = false,
-) {
-    const rows = [
-        [
-            "Name",
-            "Subscription",
-            "Resource Group",
-            "Location",
-            "Image(s)",
-            "Status",
-        ],
+function printApps(apps: ResolvedApp[], nums: boolean = false) {
+    const header = [
+        "Name",
+        "Subscription",
+        "Resource Group",
+        "Location",
+        "Image(s)",
+        "Status",
     ];
-    if (nums) {
-        rows[0] = ["#", ...rows[0]!];
-    }
-    let i = 0;
-    for (const app of await getApps(glob, tenantGlob)) {
-        const parsed = parseContainerAppId(app.id!);
+    const rows = [nums ? ["#", ...header] : header];
 
+    apps.forEach(({ app, parsed }, i) => {
         const images =
             app.template?.containers
                 ?.map((c) => c.image?.split("/").at(-1) ?? "")
                 .join("\n") ?? "";
 
-        let arr = [
+        const row = [
             app.name ?? "No name",
             parsed.subscriptionId.split("-").at(-1) ?? "",
             parsed.resourceGroupName,
-            app.location,
+            app.location ?? "",
             images,
             app.runningStatus ?? "Unknown",
         ];
+        rows.push(nums ? [i.toString(), ...row] : row);
+    });
 
-        if (nums) {
-            arr = [i.toString(), ...arr];
-            i++;
-        }
-        rows.push(arr);
-    }
-
-    console.log(table(rows));
-}
-
-async function followLogs(tenantGlob: string, glob: string = "*") {
-    const apps = await getApps(glob, tenantGlob);
-
-    let app = apps[0];
-    if (apps.length > 1) {
-        await listApps(tenantGlob, glob, true);
-        const i = parseInt(prompt("Which app do you want to follow?") ?? "-1");
-        if (i < 0 || i >= apps.length) {
-            console.log("Invalid index");
-            return;
-        }
-        app = apps[i];
-    }
-    if (!app) {
+    if (apps.length === 0) {
         console.log("No apps found");
         return;
     }
-    const parsed = parseContainerAppId(app.id!);
+    console.log(table(rows));
+}
+
+async function listApps(filter: AppFilter) {
+    printApps(await getApps(filter));
+}
+
+async function followLogs(filter: AppFilter) {
+    const apps = await getApps(filter);
+
+    let selected = apps[0];
+    if (apps.length > 1) {
+        printApps(apps, true);
+        const i = parseInt(prompt("Which app do you want to follow?") ?? "-1");
+        if (isNaN(i) || i < 0 || i >= apps.length) {
+            console.log("Invalid index");
+            return;
+        }
+        selected = apps[i];
+    }
+    if (!selected) {
+        console.log("No apps found");
+        return;
+    }
+    const { app, parsed } = selected;
     console.log(
         `az containerapp logs show --name ${app.name} --resource-group ${parsed.resourceGroupName} --follow`,
     );
@@ -163,69 +242,189 @@ async function followLogs(tenantGlob: string, glob: string = "*") {
     await $`az containerapp logs show --name ${app.name} --resource-group ${parsed.resourceGroupName} --follow`;
 }
 
-async function stopApps(tenantGlob: string, glob: string = "*") {
-    const g = new Glob(glob);
-    const subscriptions = await getCliSubscriptions(tenantGlob);
+type Action = "stop" | "start" | "restart";
 
-    const tasks = [];
+const verbs: Record<Action, [string, string]> = {
+    stop: ["stop", "Stopping"],
+    start: ["start", "Starting"],
+    restart: ["restart", "Restarting"],
+};
 
-    for (const sub of subscriptions) {
-        const credential = new AzureCliCredential({
-            tenantId: sub.tenantId,
-        });
-        const client = new ContainerAppsAPIClient(credential, sub.id);
+async function runOnApps(apps: ResolvedApp[], action: "stop" | "start") {
+    const tasks = apps.map(({ parsed, client }) => ({
+        title: " " + parsed.name,
+        task: () =>
+            action === "stop"
+                ? client.containerApps.beginStopAndWait(
+                      parsed.resourceGroupName,
+                      parsed.name,
+                  )
+                : client.containerApps.beginStartAndWait(
+                      parsed.resourceGroupName,
+                      parsed.name,
+                  ),
+    }));
+    console.log(`${verbs[action][1]} ${tasks.length} apps`);
+    await new Listr(tasks, {
+        concurrent: true,
+        exitOnError: false,
+    }).run();
+}
 
-        for await (const app of client.containerApps.listBySubscription()) {
-            if (!g.match(app.name ?? "")) {
-                continue;
-            }
-            const parsed = parseContainerAppId(app.id!);
+/** List the matching apps, ask for confirmation, then perform the action. */
+async function confirmAndRun(filter: AppFilter, action: Action) {
+    const apps = await getApps(filter);
+    printApps(apps);
+    if (apps.length === 0) return;
 
-            const prom = client.containerApps.beginStopAndWait(
-                parsed.resourceGroupName,
-                parsed.name,
-            );
-
-            tasks.push({ title: " " + parsed.name, task: () => prom });
-        }
+    const answer = prompt(
+        `Are you sure you want to ${verbs[action][0]} these ${apps.length} apps? [y/N]`,
+    );
+    if (answer?.trim().toLowerCase() !== "y") {
+        return;
     }
 
-    console.log(`Stopping ${tasks.length} apps`);
-    await new Listr(tasks as any).run();
+    if (action === "restart") {
+        await runOnApps(apps, "stop");
+        await runOnApps(apps, "start");
+    } else {
+        await runOnApps(apps, action);
+    }
 }
 
-async function startApps(tenantGlob: string, glob: string = "*") {
-    const g = new Glob(glob);
-    const credential = new AzureCliCredential();
-    const subscriptions = await getCliSubscriptions(tenantGlob);
+// ---------------------------------------------------------------------------
+// Groups
+// ---------------------------------------------------------------------------
 
-    const tasks = [];
+async function listGroups() {
+    const groups = await loadGroups();
+    if (groups.length === 0) {
+        console.log(
+            `No groups defined yet. Create one with: capp --group-create <name>\n(stored in ${groupsFilePath()})`,
+        );
+        return;
+    }
+    const rows = [["Group", "#", "Apps"]];
+    for (const g of groups) {
+        rows.push([
+            g.name,
+            g.apps.length.toString(),
+            g.apps
+                .map((a) => a.name)
+                .sort()
+                .join("\n"),
+        ]);
+    }
+    console.log(table(rows));
+    console.log(`Groups file: ${groupsFilePath()}`);
+}
 
-    for (const sub of subscriptions) {
-        const client = new ContainerAppsAPIClient(credential, sub.id);
-
-        for await (const app of client.containerApps.listBySubscription()) {
-            if (!g.match(app.name ?? "")) {
-                continue;
-            }
-            const parsed = parseContainerAppId(app.id!);
-
-            const prom = client.containerApps.beginStartAndWait(
-                parsed.resourceGroupName,
-                parsed.name,
-            );
-
-            tasks.push({ title: " " + parsed.name, task: () => prom });
-        }
+/**
+ * Open the interactive picker to create or edit a group.
+ * `filter` narrows the candidate apps shown in the picker (tenant, -g, -x).
+ */
+async function editGroup(
+    name: string,
+    filter: AppFilter,
+    mode: "create" | "edit",
+) {
+    const existing = await getGroup(name);
+    if (mode === "create" && existing) {
+        console.error(
+            `Group "${name}" already exists. Use --group-edit ${name} to change it.`,
+        );
+        process.exitCode = 1;
+        return;
+    }
+    if (mode === "edit" && !existing) {
+        console.error(
+            `Group "${name}" does not exist. Use --group-create ${name} to create it.`,
+        );
+        process.exitCode = 1;
+        return;
     }
 
-    console.log(`Starting ${tasks.length} apps`);
-    await new Listr(tasks as any).run();
+    console.log("Loading container apps…");
+    // Candidates are never restricted by group membership.
+    const apps = await getApps({ ...filter, groups: [] });
+    const candidateIds = new Set(apps.map((a) => a.app.id!.toLowerCase()));
+
+    // Existing members that are not part of the current candidate list are
+    // left untouched (e.g. when editing with a narrower -g/-x/--tenant filter).
+    const hidden: GroupMember[] = (existing?.apps ?? []).filter(
+        (m) => !candidateIds.has(m.id.toLowerCase()),
+    );
+
+    if (apps.length === 0) {
+        console.log("No apps match the current filters.");
+        return;
+    }
+
+    const items = apps.map(({ app, parsed }) => ({
+        value: app.id!.toLowerCase(),
+        label: app.name ?? "",
+        hint: `${parsed.resourceGroupName} · ${parsed.subscriptionId.split("-").at(-1)} · ${app.location ?? ""} · ${app.runningStatus ?? ""}`,
+    }));
+
+    const result = await multiSelect({
+        title:
+            `${mode === "create" ? "Create" : "Edit"} group "${name}" — select the container apps` +
+            (hidden.length
+                ? ` (+${hidden.length} members outside current filter kept)`
+                : ""),
+        items,
+        initiallySelected: (existing?.apps ?? []).map((m) =>
+            m.id.toLowerCase(),
+        ),
+    });
+
+    if (!result) {
+        console.log("Cancelled, nothing saved.");
+        return;
+    }
+
+    const byId = new Map(apps.map((a) => [a.app.id!.toLowerCase(), a]));
+    const members: GroupMember[] = [
+        ...hidden,
+        ...result.map((id) => ({
+            id: byId.get(id)!.app.id!,
+            name: byId.get(id)!.app.name ?? "",
+        })),
+    ];
+
+    if (members.length === 0) {
+        console.log("No apps selected, nothing saved.");
+        return;
+    }
+
+    await upsertGroup(name, members);
+    console.log(
+        `Saved group "${name}" with ${members.length} app(s):\n` +
+            members.map((m) => "  - " + m.name).join("\n"),
+    );
 }
 
-async function restartApps(tenantGlob: string, glob: string = "*") {
-    await stopApps(tenantGlob, glob);
-    await startApps(tenantGlob, glob);
+async function deleteGroup(name: string) {
+    const existing = await getGroup(name);
+    if (!existing) {
+        console.error(`Group "${name}" does not exist.`);
+        process.exitCode = 1;
+        return;
+    }
+    const answer = prompt(
+        `Delete group "${name}" (${existing.apps.length} apps)? [y/N]`,
+    );
+    if (answer?.trim().toLowerCase() !== "y") return;
+    await removeGroup(name);
+    console.log(`Deleted group "${name}".`);
 }
 
-export { getApps, listApps, stopApps, startApps, restartApps, followLogs };
+export {
+    getApps,
+    listApps,
+    confirmAndRun,
+    followLogs,
+    listGroups,
+    editGroup,
+    deleteGroup,
+};
